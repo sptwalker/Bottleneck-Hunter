@@ -451,6 +451,45 @@ def _merge_macro_results(results: list[dict]) -> dict:
     return base
 
 
+#: L2 目标权益单轮最大变动（百分点）。2026-11 实测：11-13 还是 20%，11-14 周度刷新直接跳到 36%，
+#: 一天跳 16 个点会让缺口驱动器次日一次性放量建仓，而价格并未给出对应信号。
+_L2_EQUITY_MAX_STEP_PCT = 10.0
+
+
+def _limit_target_equity_step(result: dict, previous_plan: dict | None,
+                              max_step: float = _L2_EQUITY_MAX_STEP_PCT) -> str | None:
+    """把 L2 目标权益相对上一版的变动限制在 max_step 内，返回告警文案（无变动则 None）。
+
+    只限**权益**仓位：它是缺口驱动器的输入，跳变直接转化成次日的大额买单；
+    cash/hedge 由 equity 反推，不必单独限。向上跳与向下跳都限——向下跳同样会触发一次集中卖出。
+    """
+    ta = result.get("target_allocation")
+    if not isinstance(ta, dict):
+        return None
+    try:
+        cur = float(ta.get("equity_pct"))
+    except (TypeError, ValueError):
+        return None
+    prev_ta = ((previous_plan or {}).get("result_json") or {}).get("target_allocation") or {}
+    try:
+        prev = float(prev_ta.get("equity_pct"))
+    except (TypeError, ValueError):
+        return None  # 无上一版（首次生成）→ 不设限
+    delta = cur - prev
+    if abs(delta) <= max_step:
+        return None
+    capped = round(prev + (max_step if delta > 0 else -max_step), 2)
+    ta["equity_pct"] = capped
+    # 同幅调整现金，保持两项之和仍为 100（其余项不动）
+    try:
+        cash = float(ta.get("cash_pct"))
+        ta["cash_pct"] = round(cash - (capped - cur), 2)
+    except (TypeError, ValueError):
+        pass
+    ta["_equity_step_capped_from"] = cur
+    return f"目标权益 {prev:.0f}% → {cur:.0f}%（单轮变动 {delta:+.0f}pct 超 {max_step:.0f}pct），已收敛至 {capped:.0f}%"
+
+
 def _clamp_target_allocation(result: dict, bounds: dict) -> list[str]:
     """把 L2 target_allocation 钳制到 L1 alloc_bounds 内，返回被钳制项的说明列表。
 
@@ -1068,32 +1107,43 @@ def record_decision_run(store: WatchlistStore, market: str, *, trigger: str = "d
     alloc = (strategic.get("result_json") or {}).get("target_allocation") or {}
 
     # 本轮涉及的执行计划 + 投委会结论
+    #
+    # 2026-11 修复：原先只遍历 `get_pending_executions()`，而投委会跑完后**通过的仍是 pending、
+    # 被否的已经变 rejected**——于是统计出来的 committee_* 恒为 0（实测 11-13 明明有 2 条共识，
+    # 台账全 0），之后靠"再查一次"才有数。改为按**本轮时间窗**直接查 committee_consensus。
     try:
         plans = market_store.get_tactical_plans_by_date(_today())
-        execs = market_store.get_pending_executions()
     except Exception:  # noqa: BLE001
-        plans, execs = [], []
+        plans = []
     approved = rejected = blocked = 0
     providers: set[str] = set()
     try:
-        for ex in execs:
-            cons = market_store.get_committee_consensus(ex.get("id") or "") or {}
-            verdict = cons.get("final_verdict") or ""
-            if verdict in ("approved", "approved_with_modifications"):
-                approved += 1
-            elif verdict == "rejected":
-                rejected += 1
-            reason = (ex.get("rejection_reason") or "")
-            if "独立性" in reason:
-                blocked += 1
-        # 参与模型：取当日委员评审（最直接反映"交叉验证是否真的交叉"）
+        since = (datetime.now(timezone.utc) - timedelta(hours=6)).isoformat(timespec="seconds")
         conn = market_store._connect()
         try:
             q, p = market_store._filtered(
-                "SELECT DISTINCT model_provider FROM committee_reviews WHERE created_at >= ?",
-                (datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0).isoformat(),),
+                "SELECT final_verdict, execution_plan_id FROM committee_consensus WHERE created_at >= ?",
+                (since,),
             )
-            providers = {r[0] for r in conn.execute(q, p).fetchall() if r[0]}
+            rows = conn.execute(q, p).fetchall()
+            approved = sum(1 for r in rows if (r[0] or "") in ("approved", "approved_with_modifications"))
+            rejected = sum(1 for r in rows if (r[0] or "") == "rejected")
+            # 独立性拦截：共识 verdict 本身是 approved，但计划被守卫拒了，只能从计划侧判
+            ids = [r[1] for r in rows if r[1]]
+            if ids:
+                ph = ",".join("?" * len(ids))
+                q2, p2 = market_store._filtered(
+                    f"SELECT COUNT(*) FROM execution_plans WHERE id IN ({ph}) "
+                    "AND rejection_reason LIKE '%独立性%'",
+                    tuple(ids),
+                )
+                blocked = int(conn.execute(q2, p2).fetchone()[0] or 0)
+            # 参与模型：取本轮委员评审（最直接反映"交叉验证是否真的交叉"）
+            q3, p3 = market_store._filtered(
+                "SELECT DISTINCT model_provider FROM committee_reviews WHERE created_at >= ?",
+                (since,),
+            )
+            providers = {r[0] for r in conn.execute(q3, p3).fetchall() if r[0]}
         finally:
             conn.close()
     except Exception as e:  # noqa: BLE001
@@ -1143,6 +1193,9 @@ def settle_decision_runs(store: WatchlistStore, *, as_of: str | None = None) -> 
     """
     as_of = as_of or _today()
     settled = 0
+    # 同一 (市场, 到期日) 只结算一次快照：同一天可能有多条 run（日常决策 + 全量刷新），
+    # 它们共享同一个「现在的权益」，逐条各算一遍会让台账看起来有多条独立结论。
+    seen: set[tuple[str, str]] = set()
     for run in store.get_pending_decision_runs(as_of):
         try:
             mstore = store.for_market(run.get("market") or "us_stock")
@@ -1155,6 +1208,10 @@ def settle_decision_runs(store: WatchlistStore, *, as_of: str | None = None) -> 
             if drift is not None:
                 direction = "偏离目标" if drift > 0 else "向目标收窄"
                 note += f"，对账偏差 {drift:+.2f}pp（{direction}）"
+            _key = (run.get("market") or "", run.get("outcome_due_date") or "")
+            if _key in seen:
+                note += "（同期已有结算快照，本条沿用同一时点）"
+            seen.add(_key)
             mstore.update_decision_run(
                 run["id"], outcome_status="settled", equity_pct_after=now_pct,
                 equity_change_pct=change, drift_pct=drift, notes=note,
@@ -1419,6 +1476,10 @@ async def run_strategic_plan(
                     _ss[_b] = _drop_out_of_pool(_ss[_b], _pool, market, store, "L2")
         # A4: 确定性钳制 L2 目标配置到 L1 alloc_bounds（防止 LLM 给出越界仓位/beta 后被下游放行）
         clamp_warnings = _clamp_target_allocation(result, alloc_bounds)
+        # 2026-11：再限制单轮变动幅度。放在 bounds 钳制之后——先保证不越 L1 边界，再保证不跳变。
+        _step_warn = _limit_target_equity_step(result, previous_plan)
+        if _step_warn:
+            clamp_warnings.append(_step_warn)
         if clamp_warnings:
             result["_clamp_warnings"] = clamp_warnings
             for w in clamp_warnings:

@@ -202,11 +202,17 @@ def execute_trade(store: WatchlistStore, plan_id: str) -> dict:
         _record_exec_failure(store, plan_id, f"{ticker} 无真实市价快照，拒绝以 LLM 估价成交")
         return {"error": "无真实市价快照，拒绝以 LLM 估价成交", "plan_id": plan_id,
                 "needs": "price_snapshot", "ticker": ticker}
-    # 挂单自动撮合：行情快照过旧(>36h)时不自动成交，等下次刷价再判。手动确认(非挂单)不受此限——用户在场。
+    # 挂单自动撮合：行情快照过旧时不自动成交，等下次刷价再判。手动确认(非挂单)不受此限——用户在场。
+    #
+    # 2026-11 修复：判据从「fetched_at 距今 36h」改为「bar 交易日是否够新」。
+    # 旧判据的致命缺陷：fetched_at 是**抓取时刻**，而盘后重复抓同一交易日的 bar 会覆盖同一行、
+    # fetched_at 仍会刷新，但周末/节假日两天不跑价 → 周一开盘时 fetched_at 必然超过 36 小时 →
+    # 挂单**永远**判为过旧、永不撮合，直到 14 天到期。实测 688376/002025 两笔挂单就是这样卡死的。
+    # 新判据看 bar 的交易日：只要该 bar 属于最近一个交易日的收盘价，就足以作为撮合依据。
     if is_resting:
-        fetched = snap.get("fetched_at") or ""
-        stale_before = (datetime.now(timezone.utc) - timedelta(hours=36)).isoformat(timespec="seconds")
-        if fetched and fetched < stale_before:
+        from bottleneck_hunter.watchlist.data_freshness import bar_age_trading_days
+
+        if bar_age_trading_days(snap.get("date", ""), market, snap.get("fetched_at", "")) > 1:
             return {"error": "行情快照过旧，暂缓自动撮合", "stale": True, "plan_id": plan_id, "ticker": ticker}
     exec_basis = real_px
 

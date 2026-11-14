@@ -24,6 +24,12 @@ COST_TABLE: dict[str, dict[str, float]] = {
     "openrouter": {"input": 2.00, "output": 8.0},
     "ollama": {"input": 0.0, "output": 0.0},
     "kimi": {"input": 0.20, "output": 0.40},
+    # 2026-11 补齐：此前 minimax 不在表内 → 落进 openai 兜底($2.5/$10)，把预估成本放大 10 倍以上，
+    # 预算熔断被提前触发，而真实花费远没那么高。价格按官方 flash 档粗略口径，接实盘账单时再校准。
+    "minimax": {"input": 0.10, "output": 0.40},
+    "xiaomimimo": {"input": 0.10, "output": 0.30},
+    # 委员会按 4 委员并行估：这里取中位档，避免未知 provider 落到 openai 兜底。
+    "committee": {"input": 0.30, "output": 0.60},
 }
 
 

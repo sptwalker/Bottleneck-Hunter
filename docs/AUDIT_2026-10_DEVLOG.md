@@ -215,3 +215,26 @@ DataHub 在成功/空返回/异常三处分别记账——空返回不算熔断�
   `test_event_backtest` 新增 ETF 免印花税 1 项。
 - 受影响的既有断言已按新口径更新（回测佣金万 2.5→万 3、美股零佣、股票最低佣金 5 元）。
 - 全量串行 pytest：2690 passed / 6 skipped。
+
+---
+
+# 追加五：生产日志复核与修复（2026-11-14）
+
+## 复核发现
+- A股仓位 7.17%（L2 目标 36%），美股 25.1%（目标 38%）
+- 11-04 起每天两市完成 L1→L4+投委会；四家 provider 已恢复，独立性拦截降到 1 次
+- 付费流量：陈旧兜底任务每 6h 为每票调 2 次 LLM，两天烧掉 55 次×2
+
+## 修复
+| 项 | 问题 | 修法 |
+|---|---|---|
+| P0-1 | 挂单按 fetched_at 36h 判过期，周末必然超期 → 永不撮合 | 新增 data_freshness.bar_age_trading_days，按交易日判定 |
+| P0-2 | 台账 committee_* 恒为 0 | 改按本轮时间窗查 committee_consensus |
+| P1-2 | L2 目标权益单日跳 16pct | 加单轮 10pct 上限，现金同步调整 |
+| P1-4 | 同日多条 run 重复结算 | 同市场同到期日共用一次快照并注明 |
+| 省流 | 情报/策略重复调用 LLM | 内容指纹一致即跳过；aggregate_fingerprint / input_fingerprint |
+| 省流 | minimax 等落 openai 兜底价 | 补 COST_TABLE 条目 |
+
+## 验收
+- 新增 test_freshness_and_cost.py 11 项
+- 全量 2702 passed / 5 skipped

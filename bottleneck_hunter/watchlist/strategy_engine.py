@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
@@ -67,6 +68,33 @@ async def refresh_intelligence_all(
                message=f"情报聚合完成：成功 {completed}，失败 {failed}")
 
 
+def _aggregate_fingerprint(aggregated: dict) -> str:
+    """把聚合数据压成指纹（长度 + 摘要），用于判断"这轮输入是否与上轮相同"。"""
+    payload = json.dumps(aggregated, ensure_ascii=False, sort_keys=True, default=str)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _same_aggregate(prev_intel: dict, aggregated: dict) -> bool:
+    """上一版情报保存的摘要与本次聚合是否等价。
+
+    历史行没有指纹字段 → 退回按各 summary 文本比对；两者都取不到时保守判 False（走 LLM）。
+    """
+    stored = prev_intel.get("aggregate_fingerprint")
+    if stored:
+        return stored == _aggregate_fingerprint(aggregated)
+    keys = ("price", "news", "sec", "options", "earnings", "scorecard")
+    fields = ("price_summary", "news_summary", "sec_summary",
+              "options_summary", "earnings_summary", "source_scorecard_summary")
+    if not any(prev_intel.get(f) for f in fields):
+        return False
+    for k, f in zip(keys, fields):
+        if json.dumps(aggregated.get(k, {}), ensure_ascii=False, sort_keys=True, default=str) != (
+            prev_intel.get(f) or "{}"
+        ):
+            return False
+    return True
+
+
 async def refresh_intelligence_one(
     ticker: str, entry_id: str, store: WatchlistStore,
     budget: BudgetTracker | None = None,
@@ -102,11 +130,25 @@ async def refresh_intelligence_one(
         aggregated = dict(zip(keys, results))
 
         # LLM 生成简报（可选）
+        #
+        # 2026-11 省流：聚合输入（价格/新闻/SEC/期权/财报/评分）与上一版**完全一致**时不调 LLM，
+        # 直接复用上一版的 brief / signals。陈旧兜底任务每 6 小时对每只票各调一次情报+策略，
+        # 两天就烧掉 55 次×2 这类重复调用——而这些票的输入大多根本没变。
         brief_text = ""
         key_signals = []
+        _prev_intel = store.get_latest_intelligence(entry_id) or {}
+        if _prev_intel and _same_aggregate(_prev_intel, aggregated):
+            brief_text = _prev_intel.get("brief_text") or ""
+            try:
+                key_signals = json.loads(_prev_intel.get("key_signals") or "[]")
+            except (ValueError, TypeError):
+                key_signals = []
+            yield _sse("stock_intel_progress", ticker=ticker, step="brief_reused",
+                       message=f"{ticker} 数据源无变化，复用上一版情报简报（省一次 LLM 调用）")
+
         llm, _sp_prov, _sp_model = get_llm_for_position(position="watchlist_strategy")
 
-        if llm and budget and budget.can_spend(estimated_tokens=1500):
+        if not brief_text and llm and budget and budget.can_spend(estimated_tokens=1500):
             yield _sse("stock_intel_progress", ticker=ticker, step="llm_brief",
                        message=f"{ticker} 正在调用 LLM 生成情报简报...")
             try:
@@ -128,6 +170,7 @@ async def refresh_intelligence_one(
             source_scorecard_summary=json.dumps(aggregated["scorecard"], ensure_ascii=False),
             brief_text=brief_text,
             key_signals=json.dumps(key_signals, ensure_ascii=False),
+            aggregate_fingerprint=_aggregate_fingerprint(aggregated),
             data_freshness=json.dumps({
                 "price": aggregated["price"].get("latest_date", ""),
                 "news": aggregated["news"].get("latest_date", ""),
@@ -397,6 +440,15 @@ async def refresh_strategy_one(
     previous_strategy = store.get_latest_strategy(entry_id)
     uzi_history = store.get_uzi_history(entry_id, limit=3)
 
+    # 2026-11 省流：情报版本与上一版策略的输入一致 → 不重复调 LLM，直接沿用上一版结果。
+    # 陈旧兜底任务每 6 小时对每只票跑一次情报+策略；情报没变时策略必然也不会变。
+    _prev = previous_strategy or {}
+    _fp = f"{latest_intel.get('id', '')}|{_prev.get('intelligence_id', '')}|{_prev.get('version', '')}"
+    if _prev and _prev.get("input_fingerprint") == _fp:
+        yield _sse("stock_strategy_skip", ticker=ticker,
+                   message=f"{ticker} 情报未变化，沿用上一版策略（省一次 LLM 调用）")
+        return
+
     strategy_id, version = store.create_strategy(entry_id, ticker, latest_intel["id"])
 
     yield _sse("stock_strategy_start", ticker=ticker, version=version,
@@ -460,6 +512,7 @@ async def refresh_strategy_one(
             signal=signal,
             confidence=confidence,
             reasoning_chain=response,
+            input_fingerprint=_fp,
         )
 
         yield _sse("stock_strategy_done", ticker=ticker, version=version, strategy_id=strategy_id,

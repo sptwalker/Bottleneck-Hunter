@@ -1073,6 +1073,10 @@ MIGRATIONS: list[str] = [
     # "最新收盘价"，被 L2 缺口、L4 定股、硬止损巡检一起消费——等于把盘中价当收盘价用。
     # provisional = 该收盘日尚未结束，值可能变；查询/回测默认忽略，收盘后下一次写入转 completed。
     "ALTER TABLE market_snapshots ADD COLUMN bar_status TEXT DEFAULT 'completed'",
+    # 2026-11 省流：情报聚合输入的指纹。与上一版一致 → 跳过 LLM，直接复用简报。
+    "ALTER TABLE stock_intelligence ADD COLUMN aggregate_fingerprint TEXT DEFAULT ''",
+    # 2026-11 省流：策略生成输入的指纹（情报版本 + 上一版策略版本）。未变 → 跳过 LLM 重新生成。
+    "ALTER TABLE strategy_records ADD COLUMN input_fingerprint TEXT DEFAULT ''",
     "ALTER TABLE market_snapshots ADD COLUMN quality_notes TEXT DEFAULT ''",
     # Phase 20A: 投资论点追踪系统
     """CREATE TABLE IF NOT EXISTS investment_theses (

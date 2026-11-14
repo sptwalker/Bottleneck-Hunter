@@ -152,7 +152,8 @@ class _IntelMixin:
                               source_scorecard_summary: str = "{}",
                               brief_text: str = "",
                               key_signals: str = "[]",
-                              data_freshness: str = "{}") -> None:
+                              data_freshness: str = "{}",
+                              aggregate_fingerprint: str = "") -> None:
         conn = self._connect()
         try:
             q, p = self._user_filter(
@@ -160,11 +161,11 @@ class _IntelMixin:
                    status='completed', completed_at=?,
                    price_summary=?, news_summary=?, sec_summary=?,
                    options_summary=?, earnings_summary=?, source_scorecard_summary=?,
-                   brief_text=?, key_signals=?, data_freshness=?
+                   brief_text=?, key_signals=?, data_freshness=?, aggregate_fingerprint=?
                    WHERE id=?""",
                 (_now_iso(), price_summary, news_summary, sec_summary,
                  options_summary, earnings_summary, source_scorecard_summary,
-                 brief_text, key_signals, data_freshness, intel_id),
+                 brief_text, key_signals, data_freshness, aggregate_fingerprint, intel_id),
             )
             conn.execute(q, p)
             conn.commit()
@@ -267,7 +268,8 @@ class _IntelMixin:
                           confidence_rating: str = "{}",
                           signal: str = "neutral",
                           confidence: int = 5,
-                          reasoning_chain: str = "") -> None:
+                          reasoning_chain: str = "",
+                          input_fingerprint: str = "") -> None:
         conn = self._connect()
         try:
             q, p = self._user_filter(
@@ -276,12 +278,12 @@ class _IntelMixin:
                    intelligence_summary=?, bull_bear_analysis=?, core_logic=?,
                    action_strategy=?, risk_control=?, targets_timeline=?,
                    strategy_comparison=?, confidence_rating=?,
-                   signal=?, confidence=?, reasoning_chain=?
+                   signal=?, confidence=?, reasoning_chain=?, input_fingerprint=?
                    WHERE id=?""",
                 (_now_iso(), intelligence_summary, bull_bear_analysis, core_logic,
                  action_strategy, risk_control, targets_timeline,
                  strategy_comparison, confidence_rating,
-                 signal, confidence, reasoning_chain, strategy_id),
+                 signal, confidence, reasoning_chain, input_fingerprint, strategy_id),
             )
             conn.execute(q, p)
             conn.commit()
