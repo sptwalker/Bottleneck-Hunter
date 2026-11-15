@@ -100,3 +100,22 @@ def test_same_aggregate_without_fingerprint_falls_back_to_text():
     assert _same_aggregate(prev, agg)
     assert not _same_aggregate({**prev, "price_summary": '{"close": 9}'}, agg)
     assert not _same_aggregate({}, agg)
+
+
+# ── 闭市不自动成交（2026-11-15 复核实测：周日晚 A 股成交） ──
+
+def test_auto_execute_skips_when_market_closed(tmp_path):
+    import asyncio
+    from unittest.mock import patch
+
+    from bottleneck_hunter.watchlist.auto_execute import auto_execute_pending
+    from bottleneck_hunter.watchlist.store import WatchlistStore
+
+    store = WatchlistStore(str(tmp_path / "ae.db")).for_user("u1").for_market("a_stock")
+
+    async def _run():
+        return [e async for e in auto_execute_pending(store, "a_stock")]
+
+    with patch("bottleneck_hunter.watchlist.market_hours.is_market_open", return_value=False):
+        events = asyncio.run(_run())
+    assert events and events[0]["data"]["reason"] == "market_closed"

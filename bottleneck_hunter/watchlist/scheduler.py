@@ -1656,7 +1656,28 @@ async def job_expire_stale_pending() -> None:
     from datetime import timedelta
 
     cutoff = (datetime.now(timezone.utc) - timedelta(days=_STALE_PENDING_DAYS)).isoformat(timespec="seconds")
-    for uid, store, _budget in _iter_users("daily_decision"):
+    # 2026-11：收尸**不需要 LLM**，因此不能走 `_iter_users("daily_decision")`——那个入口会按
+    # `_user_eligible_for_automation` 过滤掉「没配可用 LLM / 长期未登录」的用户，而恰恰是这些
+    # 用户的旧单最容易烂在库里（实测 11 笔 7~9 月的 pending 全部属于被冻结的用户，清理任务
+    # 每天报 success、processed=0，因为遍历到的用户列表里根本没有它们）。
+    # 这里直接按库里实际存在 pending 的用户集合收尸，与用户的自动化开关无关。
+    if not _wl_store:
+        return
+    _owners: set[str] = set()
+    try:
+        conn = _wl_store._connect()
+        try:
+            rows = conn.execute(
+                "SELECT DISTINCT user_id FROM execution_plans WHERE status = 'pending'"
+            ).fetchall()
+            _owners = {r[0] for r in rows if r[0]}
+        finally:
+            conn.close()
+    except Exception as e:  # noqa: BLE001 —— 取不到用户集合就退回原路径
+        logger.debug("收尸任务读取待清理用户失败: %s", e)
+    _targets = [("", _wl_store)] if not _owners else [(u, _wl_store.for_user(u)) for u in sorted(_owners)]
+    for uid, store in _targets:
+        _budget = None
         try:
             stale = store.get_stale_pending_executions(cutoff)
             if not stale:

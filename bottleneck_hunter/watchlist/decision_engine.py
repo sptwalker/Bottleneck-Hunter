@@ -3203,6 +3203,12 @@ async def run_execution_plans(
         # 「已有计划」= pending + 挂单中，避免对同一标的重复生成执行计划。
         # （原先是同一表达式写两遍、`|=` 追加在第二遍上——P1-I/N-25 的驱动直通要在这之后合成，
         #   故把两处并到一处，语义不变，只是不再让后来的读者以为其中一处是笔误。）
+        # 行情未更新到最近交易日的票：不生成新的买入/加仓（卖出不受限）。见 run_daily_decision 的标记写入。
+        try:
+            _stale_raw = store.get_preference(f"{market}::stale_buy_block::{_today()}", "") or ""
+            _stale_buy = {t for t in _stale_raw.split(",") if t}
+        except Exception:  # noqa: BLE001
+            _stale_buy = set()
         _pending_set = {ep["ticker"] for ep in store.get_pending_executions() if ep.get("ticker")}
         _resting = store.get_resting_executions()
         _resting_set = {ep["ticker"] for ep in _resting if ep.get("ticker")}
@@ -3385,6 +3391,10 @@ async def run_execution_plans(
             #   · 建仓下限（`_MIN_BUILD_WEIGHT_PCT`）—— 豁免**仍在**，但它是**结构性**的：驱动票走
             #     下方 `_gap_fill_shares` 独立分支，压根不进 `target_shares_for_buy`，故这里没有
             #     对应的判据可删。它的替代约束是"达标即停 + 步长上限 + 现金"。
+            if ticker in _stale_buy and ep.get("action") in ("buy", "add"):
+                logger.info("跳过 %s：行情未更新到最近交易日，不生成买入计划", ticker)
+                skipped += 1
+                continue
             if ticker in existing_tickers:
                 logger.info("跳过已有 pending/挂单执行计划的 %s", ticker)
                 skipped += 1
@@ -4079,6 +4089,34 @@ async def run_daily_decision(
                     l4_block_reason = str(d.get("reason") or d.get("message") or "质量门红灯")
         except Exception as e:
             logger.warning("pre_l4 质量门控失败: %s", e)
+
+        # 2026-11：行情停在上一交易日的票**不生成新的买入计划**。
+        # 病史：11-15 是周日，A股快照停在 11-13，决策仍按 11-13 的收盘价生成并成交两笔买入——
+        # 那既不是当日价也不是可成交价。卖出/减仓不受限（减险不设门槛），只拦方向为加风险的单。
+        if not l4_blocked:
+            try:
+                from bottleneck_hunter.watchlist.data_freshness import bar_age_trading_days
+
+                _stale_pool = set()
+                for _e in store.list_all():
+                    _tk = _e.get("ticker", "")
+                    if not _tk:
+                        continue
+                    _snap = store.get_latest_snapshot(_tk) or {}
+                    if _snap and bar_age_trading_days(_snap.get("date", ""), market) > 0:
+                        _stale_pool.add(_tk)
+                if _stale_pool:
+                    store.save_preference(
+                        f"{market}::stale_buy_block::{_today()}", ",".join(sorted(_stale_pool)),
+                        category="decision",
+                    )
+                    yield _sse(
+                        "decision_warning", layer="L4",
+                        message=(f"⚠ {len(_stale_pool)} 只标的行情未更新到最近交易日，"
+                                 f"本轮不为它们生成买入/加仓计划（卖出不受限）"),
+                    )
+            except Exception as e:  # noqa: BLE001 —— 留痕失败不得阻断决策
+                logger.debug("行情陈旧拦截准备失败: %s", e)
 
     # 质量门红灯＝本次 L4 零产出的明确原因。落一条 operation_log，让「被闸门拦下」在日志里
     # 留下痕迹 —— 此前只发 SSE，容器一重启证据全丢，事后根本分不清「被拦」和「没跑」。

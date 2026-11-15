@@ -127,7 +127,11 @@ def test_confirmation_binding_error_is_business_error(store, monkeypatch, bindin
     async def auto_execute():
         return [event async for event in auto_execute_pending(store, "us_stock")]
 
-    events = asyncio.run(auto_execute())
+    # 2026-11：自动执行先判开市，闭市会整段跳过。本用例验的是绑定失败路径，需显式声明开市中。
+    from unittest.mock import patch as _patch
+
+    with _patch("bottleneck_hunter.watchlist.market_hours.is_market_open", return_value=True):
+        events = asyncio.run(auto_execute())
     assert events[-1]["data"]["failed"] == (1 if code == "legacy_unbound" else 2)
     assert events[-1]["data"]["executed"] == 0
     assert store.get_execution_plan(auto_plan)["status"] == "rejected"

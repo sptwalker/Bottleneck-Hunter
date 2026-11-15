@@ -196,7 +196,9 @@ class TestStalePendingReaper:
         store.record_execution_failure(pid, "限价未达")
         store.expire_stale_pending("不存在的", "x")     # 幂等：无此计划不炸
 
-        with patch.object(scheduler, "_iter_users", return_value=iter([(UID, store, MagicMock())])):
+        # 2026-11：收尸任务改为「按库里实际有 pending 的用户」遍历（不再走 _iter_users 的 LLM 门禁），
+        # 这里给它一个包含本用例 store 的全局 store 即可。
+        with patch.object(scheduler, "_wl_store", store):
             asyncio.run(scheduler.job_expire_stale_pending())
 
         assert store.get_execution_plan(pid)["status"] == "expired"
@@ -211,20 +213,33 @@ class TestStalePendingReaper:
         from bottleneck_hunter.web import oplog
 
         oplog.set_store(store)
-        with patch.object(scheduler, "_iter_users", return_value=iter([(UID, store, MagicMock())])):
+        # 2026-11：收尸任务改为「按库里实际有 pending 的用户」遍历（不再走 _iter_users 的 LLM 门禁），
+        # 这里给它一个包含本用例 store 的全局 store 即可。
+        with patch.object(scheduler, "_wl_store", store):
             asyncio.run(scheduler.job_expire_stale_pending())
         assert store.get_operations(UID, category="error") == []
 
     def test单用户异常不中断其余用户(self, store):
+        """一个用户收尸抛异常，不得中断其他用户的收尸。
+
+        2026-11 起任务改为按「库里实际有 pending 的用户」遍历（不再走 _iter_users 的 LLM 门禁），
+        异常注入点相应移到某个用户的 store 上。
+        """
         from bottleneck_hunter.web import oplog
 
         oplog.set_store(store)
         pid = _mk_plan(store)
         _backdate(store, pid, 20)
+
         boom = MagicMock()
         boom.get_stale_pending_executions.side_effect = RuntimeError("boom")
-        with patch.object(scheduler, "_iter_users",
-                          return_value=iter([("u_boom", boom, MagicMock()), (UID, store, MagicMock())])):
+        fake_conn = MagicMock()
+        fake_conn.execute.return_value.fetchall.return_value = [("u_boom",), (UID,)]
+        fake_root = MagicMock()
+        fake_root._connect.return_value = fake_conn
+        fake_root.for_user = lambda uid, **kw: boom if uid == "u_boom" else store
+
+        with patch.object(scheduler, "_wl_store", fake_root):
             asyncio.run(scheduler.job_expire_stale_pending())
         assert store.get_execution_plan(pid)["status"] == "expired"
 

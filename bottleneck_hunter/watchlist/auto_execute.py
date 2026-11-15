@@ -114,6 +114,16 @@ async def auto_execute_pending(store, market: str) -> AsyncGenerator[dict, None]
     """
     from bottleneck_hunter.watchlist.trade_executor import confirm_and_execute
 
+    # 2026-11：闭市不成交。此前自动执行没有开市判断，周日晚 00:28 生成的 A 股计划会以「当时的快照价」
+    # 直接成交——那不是任何时刻真实可成交的价格，等于凭空造了一笔交易（实测 11-15 凌晨两笔 A 股买入）。
+    # 闭市时计划保持 pending，等开市后的第一轮自动执行再处理；挂单撮合另有自己的开市判断。
+    from bottleneck_hunter.watchlist.market_hours import is_market_open
+
+    if not is_market_open(market):
+        yield _sse("auto_execute_skipped", layer="auto_execute", reason="market_closed",
+                   message=f"{market} 当前闭市，待确认计划保留至开市后再执行")
+        return
+
     pending = store.get_pending_executions()
     # P0-A（N-1）：status=pending 不等于「投委会通过了」——非结论性裁决（法定人数不足/权重持平）
     # 此前不落动作，计划以 pending 状态滞留，自动执行一开就把它们全部成交。这里补一道独立闸门。
