@@ -1151,9 +1151,13 @@ async def run_committee_review(
         verdict_raw = consensus.get("final_verdict", "unknown")
         summary_text = consensus.get("summary", "")
         try:
-            if _is_risk_reducing(exec_plan) and verdict_raw != "approved" and (
-                verdict_raw != "approved_with_modifications" or independence_blocked
-            ):
+            # 2026-11：减险豁免必须覆盖「独立性失效」这一支。原条件写成
+            # `verdict != approved and (verdict != approved_with_modifications or independence_blocked)`，
+            # 在「裁决 approved + 独立性失效」时第一条件为假整支跳过，直接落到下面的 elif 被拒——
+            # 实测 11-17~11-24 A股 7 张卖出单（含 300938 -21%、300672 -18%）就是这样被拒的，
+            # 与「减险永不被拦」直接矛盾。改为「裁决不是通过，或交叉验证失效」都保留待确认。
+            risk_reducing = _is_risk_reducing(exec_plan)
+            if risk_reducing and (verdict_raw != "approved" or independence_blocked):
                 # 非对称否决：减险（卖出/减仓/硬止损）永不被投委会拦下——否决只能拦「加风险」。
                 # 生产实测 10 张硬止损单被否 5 张，等于风控被评审委员会架空。保留 pending 交人工/自动执行。
                 yield _sse(

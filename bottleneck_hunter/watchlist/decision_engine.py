@@ -3769,12 +3769,35 @@ async def _hard_stop_loss_sweep(store: WatchlistStore, market: str) -> AsyncGene
         logger.warning("硬止损巡检读取持仓失败: %s", e)
         return
 
-    # 已有待确认/挂单中的卖出就不再重复生成（每轮巡检都会再触发一次）
+    # 已有待确认/挂单中的卖出就不再重复生成（每轮巡检都会再触发一次）。
+    #
+    # 2026-11：不能只看「有卖单在途」——挂单限价单的成交条件是「现价 ≥ 挂单价」，
+    # 一笔等反弹的挂单卖单（实测 300938 挂 22.5，现价已跌到 20.45）**永远不会成交**，
+    # 却把该票的硬止损一并挡掉了：止损位 20.95 早被跌破，巡检每次跳过，仓位一直裸奔到挂单 14 天到期。
+    # 判据改为「这笔在途卖单在当前价下真的会成交」才算已覆盖；挂在上方的等涨单不算。
+    # 读不到价格时按已覆盖处理（保守：宁可少发一张卖单，不重复抛售）。
     try:
-        _open_sells = {
-            e.get("ticker") for e in store.get_pending_executions() + store.get_resting_executions()
-            if ((e.get("result_json") or {}).get("action") or "").lower() in ("sell", "reduce")
-        }
+        _open_sells = set()
+        for _ex in store.get_pending_executions() + store.get_resting_executions():
+            _rj = _ex.get("result_json") or {}
+            if (_rj.get("action") or "").lower() not in ("sell", "reduce"):
+                continue
+            _tk = _ex.get("ticker", "")
+            _limit = _rj.get("limit_price") or _ex.get("target_price") or 0
+            try:
+                _limit = float(_limit or 0)
+            except (TypeError, ValueError):
+                _limit = 0.0
+            if _limit <= 0:
+                _open_sells.add(_tk)          # 市价卖单：确定会成交
+                continue
+            _snap = store.get_latest_snapshot(_tk) or {}
+            _px = _snap.get("close")
+            if not _px:
+                _open_sells.add(_tk)          # 无价可判 → 保守视为覆盖
+            elif float(_px) >= _limit:
+                _open_sells.add(_tk)          # 已达限价：这张单会成交
+            # 现价低于挂单价 → 等涨单，不覆盖硬止损
     except Exception as e:  # noqa: BLE001
         logger.debug("硬止损去重读取在途卖单失败: %s", e)
         _open_sells = set()

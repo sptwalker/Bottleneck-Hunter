@@ -135,3 +135,62 @@ class TestMergeFill:
     def test_all_empty_returns_empty(self):
         assert _merge_fill({}, {}) == {}
         assert _merge_fill({"a": None}, {"a": ""}) == {}
+
+
+# ---------------------------------------------------------------------------
+# 假成功守卫：bar 停在上一交易日不得记 ok（2026-11）
+# ---------------------------------------------------------------------------
+
+class TestStaleBarTreatedAsNotOk:
+    """16:00 盘后抓价时东财被限流、兜底源 baostock 当日 EOD 未出 → 返回的最后一根是上一交易日。
+    原先只看「有没有数据」就返回 ok，心跳记 27/27 success，而当日 bar 实际只落了 4/28。"""
+
+    @pytest.mark.asyncio
+    async def test_last_bar_behind_trading_day_returns_stale(self, tmp_path, monkeypatch):
+        from bottleneck_hunter.watchlist import price_pipeline as pp
+        from bottleneck_hunter.watchlist.store import WatchlistStore
+
+        store = WatchlistStore(tmp_path / "p.db").for_market("a_stock")
+        store.add({"ticker": "600519.SS", "company_name": "贵州茅台", "market": "a_stock", "tier": "focus"})
+
+        # 让「最近交易日」固定，避免依赖真实时钟
+        monkeypatch.setattr(pp, "_fetch_via_manager", _fake_manager_old_bar)
+
+        status = await pp._fetch_one("600519.SS", store, days=30, market="a_stock")
+        assert status == "stale", f"停在上一交易日的 bar 必须是 stale 而非 ok，实际 {status!r}"
+
+    @pytest.mark.asyncio
+    async def test_last_bar_on_trading_day_returns_ok(self, tmp_path):
+        from bottleneck_hunter.watchlist import price_pipeline as pp
+        from bottleneck_hunter.watchlist.store import WatchlistStore
+
+        store = WatchlistStore(tmp_path / "p2.db").for_market("a_stock")
+        store.add({"ticker": "600519.SS", "company_name": "贵州茅台", "market": "a_stock", "tier": "focus"})
+
+        assert await _run_with(pp, store, _fake_manager_fresh_bar) == "ok"
+
+
+async def _run_with(pp, store, fake):
+    orig = pp._fetch_via_manager
+    pp._fetch_via_manager = fake
+    try:
+        return await pp._fetch_one("600519.SS", store, days=30, market="a_stock")
+    finally:
+        pp._fetch_via_manager = orig
+
+
+async def _fake_manager_old_bar(ticker, days, market):
+    """返回 2019 年的 bar（远早于任何"最近交易日"）。"""
+    return [{"ticker": ticker, "date": "2019-01-02", "open": 1.0, "high": 1.0, "low": 1.0,
+             "close": 1.0, "volume": 100, "change_pct": 0.0,
+             "fetched_at": "2019-01-02T00:00:00+00:00", "market": market}]
+
+
+async def _fake_manager_fresh_bar(ticker, days, market):
+    """返回「今天」的 bar —— 与最近交易日一致。"""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    today = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
+    return [{"ticker": ticker, "date": today, "open": 1.0, "high": 1.0, "low": 1.0,
+             "close": 1.0, "volume": 100, "change_pct": 0.0,
+             "fetched_at": datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(), "market": market}]

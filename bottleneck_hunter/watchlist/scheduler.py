@@ -383,8 +383,19 @@ async def job_price_update(market: str = "us_stock") -> dict[str, str]:
         results = await fetch_price_batch(tickers, store, market=market)
         ok_count = sum(1 for v in results.values() if v == "ok")
         fail_count = sum(1 for v in results.values() if isinstance(v, str) and v.startswith("error"))
+        # stale = 有数据但停在上一交易日（兜底源当日 EOD 未出/限流）。它不是成功：
+        # 记进 fail 维度，否则「27/27 success」会继续掩盖当日 bar 缺失（实测 16:00 只落 4/28）。
+        stale_count = sum(1 for v in results.values() if v == "stale")
+        fail_count += stale_count
         status = "success" if fail_count == 0 else ("partial" if ok_count > 0 else "error")
-        error_msg = f"{fail_count}/{len(results)} tickers failed" if fail_count > 0 else ""
+        error_msg = ""
+        if fail_count:
+            parts = []
+            if stale_count:
+                parts.append(f"{stale_count} 只行情停在上一交易日")
+            if fail_count > stale_count:
+                parts.append(f"{fail_count - stale_count} 只抓取失败")
+            error_msg = f"{fail_count}/{len(results)} tickers failed（" + "，".join(parts) + "）"
         store.update_pipeline_status(
             "price",
             last_run_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -1602,6 +1613,29 @@ async def job_poll_resting_orders() -> None:
     now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
     for uid, store, budget in _iter_users("daily_decision"):
         try:
+            # 0. 开市补执行 pending（2026-11）。决策任务固定在 18:30 / 19:30 北京跑，两市那时都已闭市，
+            #    「闭市不成交」守卫会把全部待确认计划保留下来——而**没有任何任务在开市后把它们推出去**。
+            #    实测 11-17~11-24 七个交易日零成交，仓位卡在 13%（L2 目标 21%），待确认单一直烂到 14 天收尸。
+            #    这里复用本任务已有的「每小时 + 开市判断」骨架，把积压的 pending 在开市时段消化掉。
+            from bottleneck_hunter.watchlist.auto_execute import (
+                auto_execute_pending,
+                is_auto_execute_enabled,
+            )
+
+            for _mkt in ("a_stock", "us_stock"):
+                if not is_market_open(_mkt):
+                    continue
+                _mstore = store.for_market(_mkt)
+                if not is_auto_execute_enabled(_mstore):
+                    continue
+                if not _mstore.get_pending_executions():
+                    continue
+                try:
+                    async for _evt in auto_execute_pending(_mstore, _mkt):
+                        pass  # 事件仅供 UI；此处只需把积压推完
+                except Exception as e:  # noqa: BLE001 —— 补执行失败不得影响挂单撮合
+                    logger.warning("开市补执行 pending 失败 (%s/%s): %s", uid[:8] if uid else "g", _mkt, e)
+
             resting = store.get_resting_executions()
             if not resting:
                 continue

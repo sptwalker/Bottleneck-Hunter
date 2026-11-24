@@ -275,3 +275,56 @@ class TestPositioningSignals:
     def test_empty_when_no_data(self, store):
         from bottleneck_hunter.watchlist.decision_engine import _positioning_signals
         assert _positioning_signals(store.for_market("us_stock"), ["NODATA"]) == {}
+
+
+# ── A5: 等涨挂单不得挡掉硬止损（2026-11）────────────────
+
+class TestRestingSellDoesNotMaskHardStop:
+    """挂单限价卖单的成交条件是「现价 ≥ 挂单价」。一笔挂在上方的等涨单永不成交，
+    却曾把该票的硬止损一并挡掉（实测 300938 挂 22.5、现价 20.45、止损 20.95 已破而巡检跳过）。"""
+
+    async def _collect(self, gen):
+        return [e async for e in gen]
+
+    def _seed(self, s, ticker="AAA", stop=900.0, close=850.0, limit=None, action="sell"):
+        from bottleneck_hunter.watchlist.stage_snapshot import save_stage_snapshot
+        acct = s.get_sim_account()
+        eid = s.add({"ticker": ticker, "company_name": ticker, "tier": "focus", "market": "us_stock"})
+        s.create_sim_position(acct["id"], ticker, shares=100, avg_cost=1000.0, entry_id=eid)
+        s.create_tactical_plan("sp1", eid, ticker, "2026-07-01",
+                               {"action": "hold", "exit_plan": {"stop_loss": {"price": stop}}},
+                               strict=False)
+        s.save_snapshots([{"ticker": ticker, "date": "2026-07-02", "close": close, "market": "us_stock"}])
+        if limit is not None:
+            pid = s.create_execution_plan(
+                "sp1", eid, ticker,
+                {"action": action, "shares": 100, "target_price": limit, "limit_price": limit},
+                **save_stage_snapshot(s, "L4", {"ticker": ticker, "target_price": limit}))
+            s.confirm_execution(pid)
+            s.rest_execution(pid, "2099-01-01T00:00:00+00:00")
+        return eid
+
+    async def test_resting_buy_above_market_blocks_nothing(self, store):
+        """对照组：无在途卖单 → 照常触发。"""
+        from bottleneck_hunter.watchlist.decision_engine import _hard_stop_loss_sweep
+        s = store.for_market("us_stock")
+        self._seed(s)
+        await self._collect(_hard_stop_loss_sweep(s, "us_stock"))
+        assert any(p.get("action") == "sell" for p in s.get_pending_executions())
+
+    async def test_waiting_resting_sell_does_not_mask_stop(self, store):
+        """核心回归：挂单卖价 950 高于现价 850（永不成交），硬止损仍须触发。"""
+        from bottleneck_hunter.watchlist.decision_engine import _hard_stop_loss_sweep
+        s = store.for_market("us_stock")
+        self._seed(s, limit=950.0)
+        await self._collect(_hard_stop_loss_sweep(s, "us_stock"))
+        sells = [p for p in s.get_pending_executions() if p.get("action") == "sell"]
+        assert sells, "挂在现价上方的等涨单不得挡掉硬止损"
+
+    async def test_fillable_resting_sell_still_dedups(self, store):
+        """反向保护：挂单卖价 800 低于现价 850（会成交），不该再重复生成止损单。"""
+        from bottleneck_hunter.watchlist.decision_engine import _hard_stop_loss_sweep
+        s = store.for_market("us_stock")
+        self._seed(s, limit=800.0)
+        await self._collect(_hard_stop_loss_sweep(s, "us_stock"))
+        assert s.get_pending_executions() == []

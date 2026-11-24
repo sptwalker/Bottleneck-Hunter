@@ -709,6 +709,18 @@ async def _fetch_one(ticker: str, store: WatchlistStore, days: int = 180, market
                         logger.warning("跳过异常数据 %s %s: %s",
                                        ticker, snap.get("date"), vr.errors)
                 store.save_snapshots(valid_snaps)
+                # 2026-11：拿到 bar ≠ 拿到**最近的** bar。16:00 盘后抓价时东财被限流，兜底源
+                # baostock 的当日 EOD 还没出（实测 18:00 后才有），于是返回的最后一根是上一交易日；
+                # 而这里原先只看「有没有数据」就返回 ok → 心跳记 27/27 success，当日 bar 24/28 缺失，
+                # 次日决策按旧价算仓位。假成功掩盖 bug，正是本项目最忌讳的形态。
+                # 判据用最近交易日（data_freshness），周末不会误报。
+                if market == "a_stock":
+                    from bottleneck_hunter.watchlist.data_freshness import bar_age_trading_days
+
+                    _last = (valid_snaps[-1].get("date", "") if valid_snaps else "")
+                    if bar_age_trading_days(_last, market) > 0:
+                        logger.warning("%s 最新 bar 停在 %s（落后最近交易日），本票计为 stale", ticker, _last)
+                        return "stale"
                 return "ok"
             return "no_data"
         except Exception as e:

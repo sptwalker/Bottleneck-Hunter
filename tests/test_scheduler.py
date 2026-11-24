@@ -302,3 +302,63 @@ class TestSourceHealth:
         sch.latch_until_tomorrow("q")
         assert sch.order([("q", 1), ("b", 1)]) == ["b"]
         sch._reset_for_test()
+
+
+# ── 开市补执行 pending（2026-11）─────────────────────────────
+# 病史：决策任务固定在 18:30/19:30 北京跑，两市那时都已闭市，「闭市不成交」守卫把待确认计划
+# 全部保留；而没有任何任务在开市后把它们推出去 → 11-17~11-24 七个交易日零成交。
+# 修法：复用 hourly 的挂单轮询骨架（已有开市判断）在开市时段补执行 pending。
+
+@pytest.mark.asyncio
+async def test_poll_job_drains_pending_when_market_open(monkeypatch):
+    from unittest.mock import MagicMock
+
+    import bottleneck_hunter.watchlist.scheduler as sch
+    from bottleneck_hunter.watchlist import auto_execute as ae
+
+    store = MagicMock()
+    mstore = MagicMock()
+    mstore.get_pending_executions.return_value = [{"id": "p1"}]
+    store.for_market.return_value = mstore
+    store.get_resting_executions.return_value = []
+
+    called: list[str] = []
+
+    async def fake_pending(_s, mkt):
+        called.append(mkt)
+        return
+        yield  # pragma: no cover —— 使其成为 async generator
+
+    monkeypatch.setattr(sch, "_iter_users", lambda *a, **k: iter([("u1", store, None)]))
+    monkeypatch.setattr("bottleneck_hunter.watchlist.market_hours.is_market_open",
+                        lambda m: m == "a_stock")
+    monkeypatch.setattr(ae, "auto_execute_pending", fake_pending)
+    monkeypatch.setattr(ae, "is_auto_execute_enabled", lambda s: True)
+
+    await sch.job_poll_resting_orders()
+    assert called == ["a_stock"], f"开市市场应补执行 pending，实际 {called}"
+
+
+@pytest.mark.asyncio
+async def test_poll_job_skips_pending_when_market_closed(monkeypatch):
+    from unittest.mock import MagicMock
+
+    import bottleneck_hunter.watchlist.scheduler as sch
+    from bottleneck_hunter.watchlist import auto_execute as ae
+
+    store = MagicMock()
+    store.get_resting_executions.return_value = []
+    called: list[str] = []
+
+    async def fake_pending(_s, mkt):
+        called.append(mkt)
+        return
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(sch, "_iter_users", lambda *a, **k: iter([("u1", store, None)]))
+    monkeypatch.setattr("bottleneck_hunter.watchlist.market_hours.is_market_open", lambda m: False)
+    monkeypatch.setattr(ae, "auto_execute_pending", fake_pending)
+    monkeypatch.setattr(ae, "is_auto_execute_enabled", lambda s: True)
+
+    await sch.job_poll_resting_orders()
+    assert called == [], "闭市不得补执行（那会用非可成交价成交）"

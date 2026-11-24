@@ -317,3 +317,54 @@ async def test_unknown_provider_is_not_treated_as_collusion(tmp_path, monkeypatc
     plan = await _run_committee_with_providers(store, [""], monkeypatch)
     assert plan["status"] == "pending"
     assert plan["rejection_reason"] == ""
+
+
+# ────────── (F) 独立性失效不得拦减险（2026-11）──────────
+
+async def _run_committee_sell_single_provider(store, monkeypatch, verdict="approved"):
+    """造一张 sell 计划，四位委员全在同一 provider 上。"""
+    members = list(C.MEMBERS)
+
+    async def fake_review(member, execution_plan, context, *_):
+        idx = members.index(member)
+        return {"role": member["role"], "vote": "approve", "confidence": 6,
+                "provider": "deepseek", "model": f"m{idx}"}
+
+    async def fake_consensus(reviews, discussion, weights):
+        return {"final_verdict": verdict, "summary": "测试结论",
+                "consensus_modifications": [], "approval_rate": 0.75}
+
+    monkeypatch.setattr(C, "_review_single", fake_review)
+    monkeypatch.setattr(C, "_build_consensus", fake_consensus)
+
+    from bottleneck_hunter.watchlist.stage_snapshot import save_stage_snapshot
+    bind = save_stage_snapshot(store, "L4", {"batch": ["AAA"]})
+    pid = store.create_execution_plan(
+        "tp1", "", "AAA", {"ticker": "AAA", "action": "sell", "shares": 10},
+        snapshot_id=bind["snapshot_id"], strategy_version=bind["strategy_version"])
+    plan = store.get_execution_plan(pid)
+    plan.update(bind)
+    async for _ in C.run_committee_review(store, [plan], budget=None, market="us_stock"):
+        pass
+    return store.get_execution_plan(pid)
+
+
+async def test_independence_blocked_approved_sell_is_kept(tmp_path, monkeypatch):
+    """核心回归：卖出单拿到 approved 但独立性失效 → 必须保留待确认，不得拒。
+
+    病史：原条件写成 `verdict != approved and (...)`，approve+独立性失效时整支跳过，
+    直落 elif 被 reject。生产实测 11-17~11-24 A股 7 张卖出单（含 -21% 的 300938）因此被拒，
+    仓位无法止损，正是「减险不得被拦」要防的事。
+    """
+    store = _store(tmp_path)
+    plan = await _run_committee_sell_single_provider(store, monkeypatch, verdict="approved")
+    assert plan["status"] == "pending", plan.get("rejection_reason")
+    assert "独立性" not in (plan.get("rejection_reason") or "")
+
+
+async def test_independence_blocked_buy_still_rejected(tmp_path, monkeypatch):
+    """反向保护：加风险的买入单在独立性失效时仍必须被拒（不能因为放宽减险而一起放开）。"""
+    store = _store(tmp_path)
+    plan = await _run_committee_with_providers(store, ["deepseek"], monkeypatch, verdict="approved")
+    assert plan["status"] == "rejected"
+    assert "独立性不足" in plan["rejection_reason"]
