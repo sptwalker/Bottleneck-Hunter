@@ -119,3 +119,36 @@ def test_auto_execute_skips_when_market_closed(tmp_path):
     with patch("bottleneck_hunter.watchlist.market_hours.is_market_open", return_value=False):
         events = asyncio.run(_run())
     assert events and events[0]["data"]["reason"] == "market_closed"
+
+
+# ── 策略指纹：输入未变必须真的跳过（2026-11-25）──
+
+async def test_strategy_skipped_when_inputs_unchanged(tmp_path, monkeypatch):
+    """原指纹含 `intel.id` / `prev.version`，两者每次都自增 → 永远不相等，这道闸从未命中。
+
+    实测周六单日仍跑 46 次 strategy_generation。改为按「情报内容哈希 + UZI 历史哈希」后，
+    输入不变时必须直接沿用上一版。
+    """
+    import hashlib
+    import json
+
+    from bottleneck_hunter.watchlist import strategy_engine as se
+    from bottleneck_hunter.watchlist.store import WatchlistStore
+
+    store = WatchlistStore(tmp_path / "s.db").for_user("u1").for_market("us_stock")
+    eid = store.add({"ticker": "AAA", "company_name": "AAA", "tier": "focus", "market": "us_stock"})
+    intel_id, _ = store.create_intelligence(eid, "AAA")
+    store.complete_intelligence(intel_id, aggregate_fingerprint="FP-CONTENT", brief_text="旧简报")
+    uzi = store.get_uzi_history(eid, limit=3)
+    uzi_sig = hashlib.sha256(
+        json.dumps(uzi, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:16]
+    sid, _ver = store.create_strategy(eid, "AAA", intel_id)
+    store.complete_strategy(sid, input_fingerprint=f"FP-CONTENT|{uzi_sig}")
+
+    def _boom(*a, **k):
+        raise AssertionError("输入未变却调用了 LLM")
+
+    monkeypatch.setattr(se, "get_llm_for_position", _boom)
+
+    events = [e async for e in se.refresh_strategy_one("AAA", eid, store, budget=None)]
+    assert any(e.get("event") == "stock_strategy_skip" for e in events), events

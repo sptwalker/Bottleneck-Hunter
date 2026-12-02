@@ -825,8 +825,13 @@ async def run_committee_review(
     pending_plans: list[dict],
     budget: BudgetTracker | None = None,
     market: str = "us_stock",
+    force: bool = False,
 ) -> AsyncGenerator[dict, None]:
-    """对待审执行计划逐一进行投委会评审"""
+    """对待审执行计划逐一进行投委会评审。
+
+    force=True 强制全部重评（用户在 UI 上主动点「重新评审」时用）；定时任务走默认，
+    对「已通过且未变更」的计划跳过——见循环内的省流判据。
+    """
     store = store.for_market(market)
     total = len(pending_plans)
     yield _sse("committee_start", total=total, message=f"投委会评审启动，共 {total} 条执行计划")
@@ -903,6 +908,28 @@ async def run_committee_review(
 
         entry_id = plan.get("entry_id", "")
         plan_market = plan.get("market") or market
+
+        # 2026-11 省流：投委会是单日最大的付费 token 来源（4 位委员 × 每票，分歧时再来一轮）。
+        # 但定时任务每天都会把**同一批 pending** 再评审一遍——生产实测有单子被连续评审 6 次
+        # （11-18~11-24），每次结论都是 approved，纯粹重复消耗。两条判据省掉这类调用：
+        #   ① 硬止损单：规则风控，不靠投委会背书（自动执行侧 `_is_hard_stop` 本就绕过），评审无意义；
+        #   ② 已有「通过」共识：这张单已经被委员会背书过且计划内容未变，重评不会改结论。
+        # force=True（用户在 UI 主动点重新评审）时全部照跑。
+        _rj = exec_plan if isinstance(exec_plan, dict) else {}
+        if not force and _rj.get("_hard_stop"):
+            yield _sse("committee_skipped", ticker=ticker, plan_id=plan_id, reason="hard_stop",
+                       message=f"{ticker} 硬止损单由规则风控直接放行，跳过投委会（省 4 次 LLM 调用）")
+            continue
+        if not force:
+            try:
+                _prev_c = store.get_committee_consensus(plan_id) or {}
+            except Exception:  # noqa: BLE001 —— 读不到就照常评审（宁可多花，不可漏审）
+                _prev_c = {}
+            if (_prev_c.get("final_verdict") or "") in ("approved", "approved_with_modifications"):
+                yield _sse("committee_skipped", ticker=ticker, plan_id=plan_id, reason="already_approved",
+                           message=f"{ticker} 已有通过结论且计划未变更，跳过重复评审（省 4 次 LLM 调用）")
+                continue
+
         try:
             from bottleneck_hunter.watchlist.snapshot_binding import bind_snapshot
 

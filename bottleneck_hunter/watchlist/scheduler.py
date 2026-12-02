@@ -880,6 +880,14 @@ async def job_catalyst_scan() -> None:
     for uid, store, budget in _iter_users("catalyst"):
         try:
             label = f"user={uid[:8]}" if uid else "global"
+            if store.is_low_ai_traffic():
+                # 省流模式：只做无 LLM 的过期清理，跳过 detect/judge 两类 LLM 判定。
+                # 催化剂是「锦上添花」的辅助信号，缺一轮不影响 L1-L4。
+                from bottleneck_hunter.watchlist.catalyst_monitor import check_catalyst_expiry
+
+                await _drain_sse(check_catalyst_expiry(store))
+                logger.info("Catalyst scan (%s): 省流模式，跳过 LLM 判定", label)
+                continue
             logger.info("Catalyst scan (%s) starting", label)
             from bottleneck_hunter.watchlist.catalyst_monitor import (
                 check_catalyst_expiry,
@@ -1071,6 +1079,11 @@ async def job_auto_review(market: str = "us_stock") -> None:
             unreviewed = market_store.get_trades_without_review()
             if not unreviewed:
                 logger.debug("Auto review (%s) skipped — no unreviewed trades", label)
+                continue
+            if store.is_low_ai_traffic():
+                # 省流模式：卖出复盘/偏好学习是自进化输入，但不是决策必需——缺几轮不影响交易，
+                # 交易记录仍在，关闭期间不丢数据，恢复后照常补复盘。
+                logger.info("Auto review (%s): 省流模式，暂缓 %d 笔复盘", label, len(unreviewed))
                 continue
             logger.info("Auto review (%s) starting — %d unreviewed sell trades", label, len(unreviewed))
             from bottleneck_hunter.watchlist.trade_reviewer import run_batch_review
@@ -1537,6 +1550,12 @@ async def job_stale_refresh() -> None:
                 except Exception as e:
                     logger.warning("Stale 刷价失败 (%s/%s): %s", label, market, e)
             # 逐只刷情报 + 策略（预算不足时静默跳过）
+            if store.is_low_ai_traffic():
+                # 省流模式：刷价已完成（上面），情报/策略是这笔任务里最贵的两次 LLM 调用
+                # （实测一周 263 次 strategy_generation ≈ 该任务独占的最大头）。低频下暂缓，
+                # 决策链本身会在需要时按需刷新，不依赖这里的兜底。
+                logger.info("Stale refresh (%s): 省流模式，跳过 %d 只的情报/策略刷新", label, len(stale))
+                continue
             for s in stale:
                 if budget and not budget.can_spend():
                     logger.info("Stale refresh (%s) 预算不足，停止情报/策略刷新", label)
@@ -2015,6 +2034,10 @@ async def job_forum_ai_round() -> None:
             continue  # 论坛按真实用户板隔离，无全局板（单用户模式无 sub→跳过）
         try:
             bound = store.for_user(uid)
+            if bound.is_low_ai_traffic():
+                # 省流模式：论坛 AI 发帖是纯娱乐性 token 消耗，无决策价值，整轮跳过。
+                logger.info("Forum AI round (user=%s) 跳过：已开启省流模式", uid[:8])
+                continue
             if not bound.is_forum_ai_enabled():
                 continue
             from bottleneck_hunter.watchlist.forum_ai import run_forum_ai_round

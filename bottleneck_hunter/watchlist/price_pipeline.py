@@ -618,8 +618,6 @@ async def _fetch_one(ticker: str, store: WatchlistStore, days: int = 180, market
     直接用缓存的 (snapshots, company_info) 做本用户的校验+落库——公共信息层阶段1：
     多用户共享同一支票只拉一次网络（缓解限流、提速）。cache=None 时行为完全不变。
     """
-    from bottleneck_hunter.watchlist.data_validator import validate_snapshot
-
     async with _get_sem():
         try:
             ck = (market, ticker)
@@ -687,45 +685,61 @@ async def _fetch_one(ticker: str, store: WatchlistStore, days: int = 180, market
                 logger.debug("保存 %s company profile 失败: %s", ticker, e)
 
             if snapshots:
-                # 浅拷贝每条快照：校验会往 snap 里写 market/data_quality/quality_notes，
-                # 缓存被多用户共享时不能就地改同一份 dict（否则互相污染）。
-                snapshots = [dict(s) for s in snapshots]
-                prev_snap = None
-                valid_snaps = []
-                is_st = False
-                if market == "a_stock":
-                    wl_entry = store.get_by_ticker(ticker)
-                    name = (wl_entry or {}).get("company_name_cn", "") or (wl_entry or {}).get("company_name", "")
-                    is_st = "ST" in name.upper()
-                for snap in snapshots:
-                    snap["market"] = market
-                    vr = validate_snapshot(snap, prev_snap, market, is_st=is_st)
-                    snap["data_quality"] = vr.data_quality
-                    snap["quality_notes"] = "; ".join(vr.warnings + vr.errors)
-                    if vr.valid:
-                        valid_snaps.append(snap)
-                        prev_snap = snap
-                    else:
-                        logger.warning("跳过异常数据 %s %s: %s",
-                                       ticker, snap.get("date"), vr.errors)
-                store.save_snapshots(valid_snaps)
-                # 2026-11：拿到 bar ≠ 拿到**最近的** bar。16:00 盘后抓价时东财被限流，兜底源
-                # baostock 的当日 EOD 还没出（实测 18:00 后才有），于是返回的最后一根是上一交易日；
-                # 而这里原先只看「有没有数据」就返回 ok → 心跳记 27/27 success，当日 bar 24/28 缺失，
-                # 次日决策按旧价算仓位。假成功掩盖 bug，正是本项目最忌讳的形态。
-                # 判据用最近交易日（data_freshness），周末不会误报。
-                if market == "a_stock":
-                    from bottleneck_hunter.watchlist.data_freshness import bar_age_trading_days
-
-                    _last = (valid_snaps[-1].get("date", "") if valid_snaps else "")
-                    if bar_age_trading_days(_last, market) > 0:
-                        logger.warning("%s 最新 bar 停在 %s（落后最近交易日），本票计为 stale", ticker, _last)
-                        return "stale"
-                return "ok"
+                return _persist_snapshots(ticker, snapshots, store, market)
             return "no_data"
         except Exception as e:
             logger.error("Price pipeline error for %s: %s", ticker, e)
             return f"error: {e}"
+
+
+def _persist_snapshots(ticker: str, snapshots: list[dict], store: WatchlistStore, market: str) -> str:
+    """校验并落库一批快照，返回 ok / stale / no_data。
+
+    stale = 有数据但最后一根停在最近交易日之前（兜底源当日 EOD 未出/被限流）。
+    它不是成功：调用方据此决定要不要补抓，见 fetch_price_batch 的补齐逻辑。
+    """
+    from bottleneck_hunter.watchlist.data_validator import validate_snapshot
+
+    if not snapshots:
+        return "no_data"
+    # 浅拷贝每条快照：校验会往 snap 里写 market/data_quality/quality_notes，
+    # 缓存被多用户共享时不能就地改同一份 dict（否则互相污染）。
+    snapshots = [dict(s) for s in snapshots]
+    prev_snap = None
+    valid_snaps = []
+    is_st = False
+    if market == "a_stock":
+        wl_entry = store.get_by_ticker(ticker)
+        name = (wl_entry or {}).get("company_name_cn", "") or (wl_entry or {}).get("company_name", "")
+        is_st = "ST" in name.upper()
+    for snap in snapshots:
+        snap["market"] = market
+        vr = validate_snapshot(snap, prev_snap, market, is_st=is_st)
+        snap["data_quality"] = vr.data_quality
+        snap["quality_notes"] = "; ".join(vr.warnings + vr.errors)
+        if vr.valid:
+            valid_snaps.append(snap)
+            prev_snap = snap
+        else:
+            logger.warning("跳过异常数据 %s %s: %s", ticker, snap.get("date"), vr.errors)
+    store.save_snapshots(valid_snaps)
+    if not valid_snaps:
+        # 全部被校验拒绝＝没落库，不能报 ok（否则补齐逻辑会把「依然没价」当成已补齐）。
+        logger.warning("%s 全部快照未通过校验，本轮无数据落库", ticker)
+        return "no_data"
+    # 2026-11：拿到 bar ≠ 拿到**最近的** bar。16:00 盘后抓价时东财被限流，兜底源
+    # baostock 的当日 EOD 还没出（实测 18:00 后才有），于是返回的最后一根是上一交易日；
+    # 而这里原先只看「有没有数据」就返回 ok → 心跳记 27/27 success，当日 bar 24/28 缺失，
+    # 次日决策按旧价算仓位。假成功掩盖 bug，正是本项目最忌讳的形态。
+    # 判据用最近交易日（data_freshness），周末不会误报。
+    if market == "a_stock":
+        from bottleneck_hunter.watchlist.data_freshness import bar_age_trading_days
+
+        _last = (valid_snaps[-1].get("date", "") if valid_snaps else "")
+        if bar_age_trading_days(_last, market) > 0:
+            logger.warning("%s 最新 bar 停在 %s（落后最近交易日），本票计为 stale", ticker, _last)
+            return "stale"
+    return "ok"
 
 
 async def _fetch_via_manager(ticker: str, days: int, market: str) -> list[dict]:
@@ -744,6 +758,25 @@ async def _fetch_via_manager(ticker: str, days: int, market: str) -> list[dict]:
     if "close" not in df.columns:
         return []
 
+    fundamentals = {}
+    try:
+        quote = await mgr.fetch_realtime(ticker, market)
+        if quote:
+            fundamentals["market_cap"] = quote.market_cap
+            fundamentals["pe_ratio"] = quote.pe_ratio
+    except Exception:
+        pass
+
+    return _snapshots_from_df(ticker, df, days, fundamentals,
+                              fetched_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+
+
+def _snapshots_from_df(ticker: str, df, days: int, fundamentals: dict | None = None,
+                       fetched_at: str = "") -> list[dict]:
+    """OHLCV DataFrame → 快照列表（含 RSI/MACD/SMA，仅最后一根）。"""
+    if df is None or df.empty or "close" not in df.columns:
+        return []
+    fundamentals = fundamentals or {}
     closes = df["close"].tolist()
     volumes = df["volume"].tolist() if "volume" in df.columns else [0] * len(df)
     opens = df["open"].tolist() if "open" in df.columns else closes
@@ -755,16 +788,7 @@ async def _fetch_via_manager(ticker: str, days: int, market: str) -> list[dict]:
     sma_20 = _compute_sma(closes, 20)
     sma_50 = _compute_sma(closes, 50)
 
-    fundamentals = {}
-    try:
-        quote = await mgr.fetch_realtime(ticker, market)
-        if quote:
-            fundamentals["market_cap"] = quote.market_cap
-            fundamentals["pe_ratio"] = quote.pe_ratio
-    except Exception:
-        pass
-
-    now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    now_iso = fetched_at or datetime.now(timezone.utc).isoformat(timespec="seconds")
     result = []
     start_idx = max(0, len(df) - days)
     for i in range(start_idx, len(df)):
@@ -791,9 +815,38 @@ async def _fetch_via_manager(ticker: str, days: int, market: str) -> list[dict]:
             if macd_result:
                 snap["macd"], snap["macd_signal"], snap["macd_hist"] = macd_result
         result.append(snap)
-
-    logger.info("通过 FetcherManager 获取 %s 成功: %d 条数据", ticker, len(result))
     return result
+
+
+async def _baostock_batch_fill(tickers: list[str], store: WatchlistStore, market: str,
+                               days: int = 180) -> dict[str, str]:
+    """A股兜底补齐：一次登录、连续查询，把主链路没拿到当日 bar 的票补上。
+
+    2026-12：主链路（efinance/akshare）限流时当日 bar 会大面积缺失；而旧 baostock 实现
+    每题一次 login/logout + 全局串行，28 只剩超时后排在后面的必然被丢弃（实测当日只落 4/28）。
+    这里只补「状态不是 ok」的票，返回 {ticker: 补后的状态}。
+    """
+    if not tickers:
+        return {}
+    from bottleneck_hunter.data_provider.fetchers.baostock_fetcher import BaostockFetcher
+
+    try:
+        data = await BaostockFetcher().fetch_daily_many(tickers, days)
+    except Exception as e:  # noqa: BLE001 —— 兜底失败不影响主结果
+        logger.warning("baostock 批量补齐失败: %s", e)
+        return {}
+
+    out: dict[str, str] = {}
+    for tk, df in (data or {}).items():
+        try:
+            snaps = _snapshots_from_df(tk, df, days)
+            out[tk] = _persist_snapshots(tk, snaps, store, market)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("baostock 补齐落库失败 %s: %s", tk, e)
+    if out:
+        ok = sum(1 for v in out.values() if v == "ok")
+        logger.info("baostock 批量补齐: %d/%d 只剩缺的票已更新到最近交易日", ok, len(tickers))
+    return out
 
 
 async def fetch_price_batch(tickers: list[str], store: WatchlistStore, days: int = 180, market: str = "us_stock",
@@ -808,4 +861,21 @@ async def fetch_price_batch(tickers: list[str], store: WatchlistStore, days: int
     results = {}
     for ticker, task in tasks.items():
         results[ticker] = await task
+
+    # A股兜底补齐（2026-12）：主链路限流时当日 bar 会大面积缺失，而缺口驱动与陈旧闸都依赖
+    # 「有没有最近交易日的 bar」。只对缺失/陈旧/出错的票走一次批量补齐（一次登录），
+    # 成功则状态改回 ok。超时 45s——baostock 的查询没有超时参数，卡死时不能让整个任务陪等。
+    if market == "a_stock":
+        missing = [t for t, s in results.items() if s != "ok"]
+        if missing:
+            try:
+                filled = await asyncio.wait_for(
+                    _baostock_batch_fill(missing, store, market, days), timeout=45)
+                for t, st in (filled or {}).items():
+                    if st == "ok":
+                        results[t] = "ok"
+            except asyncio.TimeoutError:
+                logger.warning("baostock 批量补齐超时(45s)，本轮放弃，剩余 %d 只留待下一轮", len(missing))
+            except Exception as e:  # noqa: BLE001
+                logger.warning("baostock 批量补齐异常: %s", e)
     return results

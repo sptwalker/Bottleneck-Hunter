@@ -35,6 +35,9 @@ function renderAutoUpdate() {
   const master = document.getElementById('au-master');
   if (master) master.checked = cfg.master_enabled === '1';
 
+  const lowai = document.getElementById('au-low-ai');
+  if (lowai) lowai.checked = cfg.low_ai_traffic === '1';
+
   const thr = document.getElementById('au-stale-threshold');
   if (thr) thr.value = cfg.stale_threshold_hours || '24';
 
@@ -122,6 +125,8 @@ function bindAutoUpdate() {
 
   document.getElementById('au-master')?.addEventListener('change', e =>
     saveUser({ master_enabled: e.target.checked }));
+  document.getElementById('au-low-ai')?.addEventListener('change', e =>
+    saveUser({ low_ai_traffic: e.target.checked }));
   document.getElementById('au-stale-threshold')?.addEventListener('change', e =>
     saveUser({ stale_threshold_hours: parseInt(e.target.value) || 24 }));
   document.getElementById('au-push-channel')?.addEventListener('change', e =>

@@ -490,6 +490,37 @@ def _limit_target_equity_step(result: dict, previous_plan: dict | None,
     return f"目标权益 {prev:.0f}% → {cur:.0f}%（单轮变动 {delta:+.0f}pct 超 {max_step:.0f}pct），已收敛至 {capped:.0f}%"
 
 
+def _apply_equity_ceiling(result: dict, ceiling: float | None) -> str | None:
+    """把 L2 目标权益钳到 ceiling 以下（现金同步上调），返回告警文案（未触发则 None）。
+
+    2026-12（病史）：漂移逃逸在「实际仓位远低于目标」时每天触发一次重生成，
+    而 LLM 每次都给出同一个高目标（52%），单轮步长上限 10pct 于是变成**每日 +10pct 的棘轮**：
+    21 → 31 → 41 → 51 → 52，账户实际只有 5%，缺口越拉越大，缺口驱动次日要追的钱也越来越多。
+    欠配时真正的问题是「执行没跟上」，不是「配置不够」——此时抬高目标只会放大缺口。
+    故逃逸路径上以「逃逸前的目标」为上限：可以下调（面对现实），不得上调。
+    """
+    if ceiling is None:
+        return None
+    ta = result.get("target_allocation")
+    if not isinstance(ta, dict):
+        return None
+    try:
+        cur = float(ta.get("equity_pct"))
+    except (TypeError, ValueError):
+        return None
+    if cur <= ceiling:
+        return None
+    ta["equity_pct"] = round(float(ceiling), 2)
+    try:
+        cash = float(ta.get("cash_pct"))
+        ta["cash_pct"] = round(cash + (cur - float(ceiling)), 2)
+    except (TypeError, ValueError):
+        pass
+    ta["_equity_ceiling_from"] = cur
+    return (f"目标权益 {cur:.0f}% 高于逃逸前 {float(ceiling):.0f}%，已回钳"
+            f"（执行未跟上时不抬高目标，否则缺口只会越追越大）")
+
+
 def _clamp_target_allocation(result: dict, bounds: dict) -> list[str]:
     """把 L2 target_allocation 钳制到 L1 alloc_bounds 内，返回被钳制项的说明列表。
 
@@ -1324,8 +1355,12 @@ async def run_strategic_plan(
     budget: BudgetTracker | None = None,
     market: str = "us_stock",
     force: bool = False,
+    equity_ceiling: float | None = None,
 ) -> AsyncGenerator[dict, None]:
-    """生成全新的 L2 组合策略。force=True 忽略当日复用缓存强制重生成。"""
+    """生成全新的 L2 组合策略。force=True 忽略当日复用缓存强制重生成。
+
+    equity_ceiling: 目标权益的硬上限（逃逸重生成时传入上一版目标，防「追高棘轮」）。
+    """
     store = store.for_market(market)
     yield _sse("decision_start", layer="L2", action="generate", message="开始生成 L2 组合策略...")
 
@@ -1480,6 +1515,10 @@ async def run_strategic_plan(
         _step_warn = _limit_target_equity_step(result, previous_plan)
         if _step_warn:
             clamp_warnings.append(_step_warn)
+        # 逃逸重生成时不得抬目标（见 _apply_equity_ceiling 病史注释）
+        _ceil_warn = _apply_equity_ceiling(result, equity_ceiling)
+        if _ceil_warn:
+            clamp_warnings.append(_ceil_warn)
         if clamp_warnings:
             result["_clamp_warnings"] = clamp_warnings
             for w in clamp_warnings:
@@ -4016,10 +4055,15 @@ async def run_daily_decision(
 
     # Step 0.5: 投资论点有效性检查
     try:
-        from bottleneck_hunter.watchlist.thesis_tracker import check_all_theses
+        if store.is_low_ai_traffic():
+            # 省流模式：论点有效性检查每轮要为每只票调一次 LLM，属辅助信号；跳过不影响 L1-L4。
+            yield _sse("decision_info", layer="thesis",
+                       message="省流模式：跳过投资论点有效性检查（省 N 次 LLM 调用）")
+        else:
+            from bottleneck_hunter.watchlist.thesis_tracker import check_all_theses
 
-        async for evt in check_all_theses(store):
-            yield evt
+            async for evt in check_all_theses(store):
+                yield evt
     except Exception as e:
         logger.warning("论点检查失败: %s", e)
 
@@ -4068,7 +4112,19 @@ async def run_daily_decision(
                         message=f"⚠ 组合实际配置已偏离该 L2 目标 {_escape['drift_pct']:+.1f}pct（阈值 "
                         f"{_escape['threshold_pct']:.0f}pct），不再沿用旧组合策略，强制重生成 L2",
                     )
-                    async for evt in run_strategic_plan(store, budget, market=market, force=True):
+                    # 欠配（实际权益 < 目标）时以旧目标为上限：问题是执行没跟上，抬目标只会让缺口更大。
+                    # 生产实测 11-24~12-01 目标被每日 +10pct 的步长上限带着棘轮上涨 21→52，而账户停在 5%。
+                    _ceil: float | None = None
+                    _drift = _escape.get("drift") or {}
+                    try:
+                        _act = float(_drift.get("actual_equity_pct"))
+                        _tgt = float(_drift.get("target_equity_pct"))
+                        if _act < _tgt:
+                            _ceil = _tgt
+                    except (TypeError, ValueError):
+                        _ceil = None
+                    async for evt in run_strategic_plan(store, budget, market=market, force=True,
+                                                        equity_ceiling=_ceil):
                         yield evt
                 else:
                     async for evt in run_deviation_check(store, budget, market=market):

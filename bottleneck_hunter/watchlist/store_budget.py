@@ -21,6 +21,10 @@ AUTO_UPDATE_DEFAULTS: dict[str, str] = {
     "catalyst": "1",          # 催化剂扫描与判定
     "vip_project": "1",       # VIP 每日系统推算（按最新收盘价重估持仓，标注待校准）
     "full_refresh": "1",      # 周期性全量刷新（数据+决策一条龙）
+    # 省流模式（2026-12）：打开后只关「低价值 AI 消耗」，核心决策链（L1-L4+投委会）不受影响。
+    # 关闭的项见 scheduler 各 job 内的 is_low_ai_traffic() 判据（论坛 AI 发帖、陈旧刷新里的情报/策略、
+    # 催化剂判定、卖出复盘、论点提取）。行情/数据类任务照常，不省数据只省 token。
+    "low_ai_traffic": "0",
     "stale_threshold_hours": "24",
     "push_webhook_url": "",    # 单通道 IM 推送 webhook（空=不推送；见 watchlist/push.py）
     "push_channel": "",        # 推送渠道 bark/serverchan/feishu（空=不推送）
@@ -145,6 +149,10 @@ class _BudgetMixin:
         if cfg.get("master_enabled", "1") != "1":
             return False
         return cfg.get(category, "1") == "1"
+
+    def is_low_ai_traffic(self) -> bool:
+        """省流模式：只关低价值 AI 消耗，核心决策链不受影响（见 AUTO_UPDATE_DEFAULTS 注释）。"""
+        return self.get_auto_update_config().get("low_ai_traffic", "0") == "1"
 
 
     def update_pipeline_status(self, name: str, **fields) -> None:

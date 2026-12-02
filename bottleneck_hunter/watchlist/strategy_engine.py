@@ -440,10 +440,18 @@ async def refresh_strategy_one(
     previous_strategy = store.get_latest_strategy(entry_id)
     uzi_history = store.get_uzi_history(entry_id, limit=3)
 
-    # 2026-11 省流：情报版本与上一版策略的输入一致 → 不重复调 LLM，直接沿用上一版结果。
+    # 2026-11 省流：情报**内容**与 UZI 历史都与上一版策略的输入一致 → 不重复调 LLM，直接沿用。
     # 陈旧兜底任务每 6 小时对每只票跑一次情报+策略；情报没变时策略必然也不会变。
+    #
+    # 修复（2026-11-25）：原指纹用了 `intel.id` 和 `prev.version`——两者每次刷新/每次生成都会自增，
+    # 于是指纹**永远不会相等**，这道闸从未命中过（实测周六单日仍跑 46 次 strategy_generation）。
+    # 改为只取「输入内容」：情报聚合指纹（内容哈希）+ UZI 历史的哈希。
     _prev = previous_strategy or {}
-    _fp = f"{latest_intel.get('id', '')}|{_prev.get('intelligence_id', '')}|{_prev.get('version', '')}"
+    _uzi_sig = hashlib.sha256(
+        json.dumps(uzi_history, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()[:16]
+    _intel_sig = latest_intel.get("aggregate_fingerprint") or latest_intel.get("id", "")
+    _fp = f"{_intel_sig}|{_uzi_sig}"
     if _prev and _prev.get("input_fingerprint") == _fp:
         yield _sse("stock_strategy_skip", ticker=ticker,
                    message=f"{ticker} 情报未变化，沿用上一版策略（省一次 LLM 调用）")

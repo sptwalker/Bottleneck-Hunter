@@ -91,6 +91,7 @@ class AutoUpdatePatch(BaseModel):
     auto_review: bool | None = None
     catalyst: bool | None = None
     full_refresh: bool | None = None
+    low_ai_traffic: bool | None = None
     stale_threshold_hours: int | None = Field(None, ge=1, le=720)
     push_webhook_url: str | None = None
     push_channel: str | None = None

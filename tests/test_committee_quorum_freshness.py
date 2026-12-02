@@ -368,3 +368,87 @@ async def test_independence_blocked_buy_still_rejected(tmp_path, monkeypatch):
     plan = await _run_committee_with_providers(store, ["deepseek"], monkeypatch, verdict="approved")
     assert plan["status"] == "rejected"
     assert "独立性不足" in plan["rejection_reason"]
+
+
+# ────────── (G) 省流：已通过/硬止损不重复评审（2026-11）──────────
+
+async def _make_plan(store, action="buy"):
+    from bottleneck_hunter.watchlist.stage_snapshot import save_stage_snapshot
+    bind = save_stage_snapshot(store, "L4", {"batch": ["AAA"]})
+    pid = store.create_execution_plan(
+        "tp1", "", "AAA", {"ticker": "AAA", "action": action, "shares": 10},
+        snapshot_id=bind["snapshot_id"], strategy_version=bind["strategy_version"])
+    plan = store.get_execution_plan(pid)
+    plan.update(bind)
+    return plan
+
+
+def _patch_review(monkeypatch, calls, verdict="approved", providers=("qwen", "deepseek")):
+    members = list(C.MEMBERS)
+
+    async def fake_review(member, execution_plan, context, *_):
+        calls.append(member["role"])
+        idx = members.index(member)
+        return {"role": member["role"], "vote": "approve", "confidence": 6,
+                "provider": providers[idx % len(providers)], "model": f"m{idx}"}
+
+    async def fake_consensus(reviews, discussion, weights):
+        return {"final_verdict": verdict, "summary": "测试结论",
+                "consensus_modifications": [], "approval_rate": 0.75}
+
+    monkeypatch.setattr(C, "_review_single", fake_review)
+    monkeypatch.setattr(C, "_build_consensus", fake_consensus)
+
+
+async def _run_review(store, plan, force=False):
+    async for _ in C.run_committee_review(store, [plan], budget=None, market="us_stock", force=force):
+        pass
+
+
+async def test_second_review_of_approved_plan_is_skipped(tmp_path, monkeypatch):
+    """定时任务每天重评同一批 pending：已通过且未变更的单不再消耗 4 次 LLM 调用。
+
+    生产实测有单子被连续评审 6 次（11-18~11-24），每次结论都是 approved。
+    """
+    store = _store(tmp_path)
+    plan = await _make_plan(store)
+    calls: list[str] = []
+    _patch_review(monkeypatch, calls)
+
+    await _run_review(store, plan)
+    first = len(calls)
+    assert first > 0 and store.get_execution_plan(plan["id"])["status"] == "pending"
+
+    await _run_review(store, plan)          # 第二轮：应跳过
+    assert len(calls) == first, "已通过的计划被重复评审"
+
+
+async def test_force_review_still_reruns(tmp_path, monkeypatch):
+    """用户在 UI 主动点「重新评审」→ force=True 必须真的重评。"""
+    store = _store(tmp_path)
+    plan = await _make_plan(store)
+    calls: list[str] = []
+    _patch_review(monkeypatch, calls)
+
+    await _run_review(store, plan)
+    first = len(calls)
+    await _run_review(store, plan, force=True)
+    assert len(calls) > first
+
+
+async def test_hard_stop_plan_never_goes_to_committee(tmp_path, monkeypatch):
+    """硬止损单是规则风控，不靠投委会背书（自动执行侧本就绕过）→ 一次 LLM 都不该调。"""
+    store = _store(tmp_path)
+    from bottleneck_hunter.watchlist.stage_snapshot import save_stage_snapshot
+    bind = save_stage_snapshot(store, "L4", {"batch": ["AAA"]})
+    pid = store.create_execution_plan(
+        "tp1", "", "AAA",
+        {"ticker": "AAA", "action": "sell", "shares": 10, "_hard_stop": True},
+        snapshot_id=bind["snapshot_id"], strategy_version=bind["strategy_version"])
+    plan = store.get_execution_plan(pid)
+    plan.update(bind)
+    calls: list[str] = []
+    _patch_review(monkeypatch, calls)
+
+    await _run_review(store, plan)
+    assert calls == []

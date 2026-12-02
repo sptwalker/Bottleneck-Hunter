@@ -554,7 +554,7 @@ async def trigger_committee_review(request: Request, market: str = "us_stock", u
     if not pending:
         return {"message": "无待审执行计划"}
     from bottleneck_hunter.watchlist.committee import run_committee_review
-    return _sse_response(request, refresh_guard.guarded(user["sub"], run_committee_review(store, pending, _user_budget(user), market=market)))
+    return _sse_response(request, refresh_guard.guarded(user["sub"], run_committee_review(store, pending, _user_budget(user), market=market, force=True)))
 
 
 @router.get("/committee/reviews/{plan_id}")
